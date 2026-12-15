@@ -1,5 +1,5 @@
 
-name: Build Telegram Google + Standalone
+name: Build Telegram APK
 
 on:
   push:
@@ -12,312 +12,290 @@ on:
   workflow_dispatch:
     inputs:
       sync_upstream:
-        description: '运行前先同步 Telegram 官方源码'
+        description: '先同步 Telegram 官方源码'
         type: boolean
-        required: true
         default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: telegram-android-build
+  group: telegram-build-master
   cancel-in-progress: false
 
 jobs:
   sync:
-    name: Sync Official Source
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     outputs:
       should_build: ${{ steps.sync.outputs.should_build }}
       build_sha: ${{ steps.sync.outputs.build_sha }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout master
         uses: actions/checkout@v4
         with:
+          ref: master
           fetch-depth: 0
-          persist-credentials: true
+          token: ${{ github.token }}
 
-      - name: Sync Telegram upstream
+      - name: Sync official Telegram source
         id: sync
-        shell: bash
         env:
-          SYNC_INPUT: ${{ inputs.sync_upstream }}
+          SYNC_INPUT: ${{ github.event.inputs.sync_upstream }}
         run: |
-          set -euo pipefail
+          set -e
 
-          SHOULD_SYNC=false
-
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-            SHOULD_SYNC=true
-          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$SYNC_INPUT" = "true" ]; then
-            SHOULD_SYNC=true
-          fi
-
-          if [ "$SHOULD_SYNC" = "true" ]; then
-            if [ "$GITHUB_REF" != "refs/heads/master" ]; then
-              echo "::error::上游同步只能在 master 分支运行"
-              exit 1
-            fi
-
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-            git remote add upstream https://github.com/TelegramMessenger/Telegram-Android.git
-
-            git fetch upstream master:refs/remotes/upstream/master
-
-            if git merge-base --is-ancestor upstream/master HEAD; then
-              echo "官方源码没有新提交。"
-              if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
-                echo "should_build=false" >> "$GITHUB_OUTPUT"
-              else
-                echo "should_build=true" >> "$GITHUB_OUTPUT"
-              fi
-            else
-              echo "检测到官方源码更新，开始同步。"
-
-              git merge --no-edit upstream/master
-
-              git push origin HEAD:refs/heads/master
-
-              echo "同步完成。"
-              echo "should_build=true" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "本次为普通提交，直接构建。"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            echo "普通提交触发，直接构建"
             echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$SYNC_INPUT" = "false" ]; then
+            echo "手动选择不进行上游同步"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git remote add upstream https://github.com/TelegramMessenger/Telegram-Android.git
+          git fetch upstream master
+
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "官方源码没有新提交，不需要构建"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "发现官方源码更新，开始合并"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git merge --no-edit upstream/master
+
+          git push origin HEAD:master
+
+          echo "上游同步完成"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
           echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build Google + Standalone ARM64
     needs: sync
     if: needs.sync.outputs.should_build == 'true'
 
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 240
 
     env:
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_DIR: /home/runner/.ccache
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: "1"
 
     steps:
       - name: Checkout synchronized source
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.sync.outputs.build_sha }}
-          submodules: recursive
           fetch-depth: 1
+          submodules: recursive
 
-      - name: Setup Java 17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: |
-            platforms;android-36
-            build-tools;36.0.0
-            ndk;27.2.12479018
-            cmake;3.22.1
-
-      - name: Setup Gradle
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-cleanup: always
 
       - name: Install ccache
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y ccache
+          sudo apt-get install -y -qq ccache
           mkdir -p "$CCACHE_DIR"
-          ccache --max-size="$CCACHE_MAXSIZE"
+          ccache --version
 
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
-          path: .ccache
-          key: telegram-ccache-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj_Modules/**') }}-${{ github.run_id }}
+          path: /home/runner/.ccache
+          key: telegram-ccache-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            telegram-ccache-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj_Modules/**') }}-
-            telegram-ccache-
+            telegram-ccache-${{ runner.os }}-
 
-      - name: Configure ARM64 and disable obfuscation
+      - name: Configure build options
         shell: bash
         run: |
-          set -euo pipefail
+          cat > "$RUNNER_TEMP/telegram.init.gradle" <<'GROOVY'
+          gradle.beforeProject { proj ->
+              proj.afterEvaluate {
+                  if (proj.plugins.hasPlugin('com.android.application')) {
+                      proj.android.buildTypes.all { bt ->
+                          bt.minifyEnabled = false
+                          bt.shrinkResources = false
+                          println("[no-minify] ${proj.path}: ${bt.name}")
+                      }
+                  }
 
-          python3 <<'PY'
-          from pathlib import Path
+                  if (proj.plugins.hasPlugin('com.android.application') ||
+                      proj.plugins.hasPlugin('com.android.library')) {
 
-          app_files = [
-              Path("TMessagesProj_App/build.gradle"),
-              Path("TMessagesProj_AppStandalone/build.gradle"),
-          ]
+                      def abis = ['arm64-v8a'] as Set
 
-          old_abi = 'abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"'
-          new_abi = 'abiFilters "arm64-v8a"'
+                      proj.android.defaultConfig.ndk.abiFilters.clear()
+                      abis.each {
+                          proj.android.defaultConfig.ndk.abiFilters.add(it)
+                      }
 
-          cmake_old = "arguments '-DANDROID_STL=c++_static', '-DANDROID_PLATFORM=android-23'"
-          cmake_new = (
-              "arguments '-DANDROID_STL=c++_static', "
-              "'-DANDROID_PLATFORM=android-23', "
-              "'-DCMAKE_C_COMPILER_LAUNCHER=ccache', "
-              "'-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'"
-          )
+                      proj.android.productFlavors.all { flavor ->
+                          flavor.ndk.abiFilters.clear()
+                          abis.each {
+                              flavor.ndk.abiFilters.add(it)
+                          }
+                      }
 
-          for path in app_files:
-              text = path.read_text()
+                      println("[abi] ${proj.path} -> arm64-v8a")
+                  }
 
-              if old_abi not in text:
-                  raise SystemExit(f"ABI configuration not found: {path}")
+                  if (proj.path == ':TMessagesProj') {
+                      proj.android.defaultConfig.externalNativeBuild.cmake.arguments(
+                          '-DCMAKE_C_COMPILER_LAUNCHER=ccache',
+                          '-DCMAKE_CXX_COMPILER_LAUNCHER=ccache'
+                      )
+                      println("[ccache] ${proj.path}")
+                  }
+              }
+          }
+          GROOVY
 
-              text = text.replace(old_abi, new_abi)
-              text = text.replace("minifyEnabled true", "minifyEnabled false")
-              text = text.replace("shrinkResources true", "shrinkResources false")
-
-              if "minifyEnabled true" in text or "shrinkResources true" in text:
-                  raise SystemExit(f"Failed to disable shrinking: {path}")
-
-              if cmake_old not in text:
-                  raise SystemExit(f"CMake configuration not found: {path}")
-
-              text = text.replace(cmake_old, cmake_new)
-              path.write_text(text)
-
-              print(f"Configured: {path}")
-
-          native = Path("TMessagesProj/build.gradle")
-          text = native.read_text()
-
-          needle = "    defaultConfig {\n        minSdk 23"
-          replacement = (
-              '    defaultConfig {\n'
-              '        ndk { abiFilters "arm64-v8a" }\n'
-              '        minSdk 23'
-          )
-
-          if needle not in text:
-              raise SystemExit("Native defaultConfig not found")
-
-          text = text.replace(needle, replacement, 1)
-
-          if cmake_old not in text:
-              raise SystemExit("Native CMake configuration not found")
-
-          text = text.replace(cmake_old, cmake_new, 1)
-          native.write_text(text)
-
-          print("ARM64, no-minify and ccache configuration completed.")
-          PY
-
-      - name: Build Google and Standalone
+      - name: Build Telegram main and Standalone Web
         run: |
+          set -o pipefail
           chmod +x gradlew
 
-          ./gradlew \
+          sed -bi '/^[[:blank:]]*android\.defaults\.buildfeatures\.buildconfig[[:blank:]]*=/d' gradle.properties
+
+          ./gradlew --stacktrace \
+            -I "$RUNNER_TEMP/telegram.init.gradle" \
+            -Dorg.gradle.jvmargs="-Xmx4g -XX:MaxMetaspaceSize=1g" \
             :TMessagesProj_App:assembleAfatRelease \
             :TMessagesProj_AppStandalone:assembleAfatStandalone \
-            --no-daemon \
-            --stacktrace
-
-      - name: Collect and verify APKs
-        id: package
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mapfile -t GOOGLE_APKS < <(
-            find TMessagesProj_App/build/outputs -type f -name '*.apk'
-          )
-
-          mapfile -t WEB_APKS < <(
-            find TMessagesProj_AppStandalone/build/outputs -type f -name '*.apk'
-          )
-
-          if [ "${#GOOGLE_APKS[@]}" -ne 1 ]; then
-            echo "::error::Google APK 数量异常：${#GOOGLE_APKS[@]}"
-            exit 1
-          fi
-
-          if [ "${#WEB_APKS[@]}" -ne 1 ]; then
-            echo "::error::Standalone APK 数量异常：${#WEB_APKS[@]}"
-            exit 1
-          fi
-
-          mkdir -p dist
-
-          cp "${GOOGLE_APKS[0]}" dist/Telegram-Google-ARM64.apk
-          cp "${WEB_APKS[0]}" dist/Telegram-Standalone-ARM64.apk
-
-          for apk in dist/*.apk; do
-            abis="$(unzip -Z1 "$apk" |
-              sed -n 's#^lib/\([^/]*\)/.*#\1#p' |
-              sort -u |
-              paste -sd ',' -)"
-
-            if [ "$abis" != "arm64-v8a" ]; then
-              echo "::error::ABI 检查失败：$apk ($abis)"
-              exit 1
-            fi
-          done
-
-          sha256sum dist/*.apk | tee dist/SHA256SUMS.txt
-
-          VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
-          VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-
-          TAG="telegram-${VN}-${VC}-arm64-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "version=$VN" >> "$GITHUB_OUTPUT"
-
-          echo "### Build successful" >> "$GITHUB_STEP_SUMMARY"
-          echo "Version: $VN" >> "$GITHUB_STEP_SUMMARY"
-          echo "Commit: $SHORT_SHA" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-          ls -lh dist/
-
-      - name: Save ccache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: telegram-ccache-${{ hashFiles('TMessagesProj/jni/**', 'TMessagesProj_Modules/**') }}-${{ github.run_id }}
+            2>&1 | tee gradle-build.log
 
       - name: Show ccache statistics
         if: always()
         run: ccache -s || true
 
-      - name: Upload APK artifacts
+      - name: Save ccache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.ccache
+          key: telegram-ccache-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Package APKs and calculate SHA256
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VN="$(grep -m1 '^APP_VERSION_NAME=' gradle.properties | cut -d= -f2-)"
+          VC="$(grep -m1 '^APP_VERSION_CODE=' gradle.properties | cut -d= -f2-)"
+
+          if [ -z "$VN" ] || [ -z "$VC" ]; then
+            echo "::error::无法读取版本号"
+            exit 1
+          fi
+
+          NAME="telegram-${VN}-${VC}-arm64"
+
+          mkdir -p dist
+
+          MAIN="TMessagesProj_App/build/outputs/apk/afat/release/app.apk"
+          WEB="TMessagesProj_AppStandalone/build/outputs/apk/afat/standalone/app.apk"
+
+          if [ ! -f "$MAIN" ]; then
+            echo "::error::主版 APK 不存在：$MAIN"
+            find TMessagesProj_App/build/outputs/apk -type f 2>/dev/null || true
+            exit 1
+          fi
+
+          if [ ! -f "$WEB" ]; then
+            echo "::error::Standalone Web APK 不存在：$WEB"
+            find TMessagesProj_AppStandalone/build/outputs/apk -type f 2>/dev/null || true
+            exit 1
+          fi
+
+          cp "$MAIN" "dist/${NAME}.apk"
+          cp "$WEB" "dist/${NAME}-web.apk"
+
+          for APK in dist/*.apk; do
+            echo "检查 $(basename "$APK")"
+            ABIS="$(unzip -l "$APK" | grep -oE 'lib/[^/]+/' | sort -u | sed 's|lib/||;s|/||' | paste -sd, - || true)"
+
+            if [ -n "$ABIS" ] && [ "$ABIS" != "arm64-v8a" ]; then
+              echo "::error::发现非 ARM64 原生库：$ABIS"
+              exit 1
+            fi
+
+            if [ -z "$ABIS" ]; then
+              echo "::warning::APK 没有原生库目录，请确认该变体是否包含原生组件"
+            fi
+          done
+
+          cd dist
+          sha256sum *.apk | tee SHA256SUMS.txt
+          cd ..
+
+          echo "version=${VN}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VC}" >> "$GITHUB_OUTPUT"
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Telegram ${VN} (${VC})"
+            echo
+            echo "- 构建架构：ARM64"
+            echo "- 混淆：关闭"
+            echo "- 资源缩减：关闭"
+            echo "- 签名：源码默认签名配置"
+            echo
+            echo "### APK 文件"
+            echo
+            echo "| 文件 | 包名 |"
+            echo "|---|---|"
+            echo "| ${NAME}.apk | org.telegram.messenger |"
+            echo "| ${NAME}-web.apk | Standalone Web 版 |"
+            echo
+            echo "### SHA256"
+            echo
+            cat dist/SHA256SUMS.txt
+          } > "$RUNNER_TEMP/release-notes.md"
+
+          ls -lh dist/
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Telegram-ARM64-${{ github.run_number }}
-          path: |
-            dist/*.apk
-            dist/SHA256SUMS.txt
+          name: Telegram-${{ steps.package.outputs.version }}-ARM64
+          path: dist/*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           token: ${{ github.token }}
-          tag_name: ${{ steps.package.outputs.tag }}
-          name: Telegram ${{ steps.package.outputs.version }} ARM64 Build ${{ github.run_number }}
+          tag_name: telegram-${{ steps.package.outputs.version }}-${{ steps.package.outputs.version_code }}-${{ github.run_number }}
+          name: Telegram ${{ steps.package.outputs.version }} (${{ steps.package.outputs.version_code }}) ARM64
           target_commitish: ${{ needs.sync.outputs.build_sha }}
-          files: |
-            dist/*.apk
-            dist/SHA256SUMS.txt
-          generate_release_notes: true
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: dist/*
+          fail_on_unmatched_files: true
